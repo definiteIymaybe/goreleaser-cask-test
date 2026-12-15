@@ -1,0 +1,23 @@
+version: 2
+project_name: cask-probe
+builds:
+  - binary: cask-probe
+    env: [CGO_ENABLED=0]
+    goos: [darwin]
+    goarch: [amd64, arm64]
+archives:
+  - formats: [binary]
+homebrew_casks:
+  - name: cask-probe
+    repository:
+      owner: definiteIymaybe
+      name: goreleaser-cask-test
+    skip_upload: true
+    homepage: https://example.invalid
+    description: Disposable cask contract fixture
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}"]
+          end
