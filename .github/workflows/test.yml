@@ -1,0 +1,94 @@
+name: Cask contract test
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Prepare disposable fixture
+        run: |
+          go mod init example.invalid/cask-probe
+          printf 'package main\nimport "fmt"\nfunc main() { fmt.Println("cask-probe-ok") }\n' > main.go
+          git add go.mod main.go
+          git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m fixture
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de
+        with:
+          version: v2.19.0
+          args: check
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de
+        with:
+          version: v2.19.0
+          args: release --snapshot --clean --skip=publish
+      - name: Verify generated contract
+        run: |
+          cask=dist/homebrew/Casks/cask-probe.rb
+          cat "$cask"
+          grep -F 'postflight_steps do' "$cask"
+          grep -F 'run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{staged_path}}"]' "$cask"
+          ! grep -E '^[[:space:]]*postflight do' "$cask"
+          brew --version
+          brew info --cask "$PWD/$cask" 2>&1 | tee brew-info.log
+          ! grep -Ei 'postflight.*deprecated' brew-info.log
+      - name: Exercise install with local payload and positive control
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, platform, hashlib
+          root = pathlib.Path.cwd()
+          arch = {"arm64":"arm64", "x86_64":"amd64"}[platform.machine()]
+          candidates = list((root / "dist").glob(f"cask-probe_*_darwin_{arch}"))
+          assert len(candidates) == 1, candidates
+          payload = candidates[0]
+          cask = (root / "dist/homebrew/Casks/cask-probe.rb").read_text()
+          digest = hashlib.sha256(payload.read_bytes()).hexdigest()
+          assert digest in cask
+          # Only transport is changed: all downloads use our local binary.
+          cask = re.sub(r'^\s*url ".*"$', lambda m: m.group(0).split('url ')[0] + 'url "' + payload.as_uri() + '"', cask, flags=re.M)
+          # Seed an attribute immediately before the postflight hook using a
+          # separate run step. This makes the test independent of Gatekeeper
+          # behavior on headless runners.
+          seed = '    run "/usr/bin/xattr", args: ["-w", "com.apple.quarantine", "0081;00000000;Fixture;", "{{staged_path}}/' + payload.name + '"]\n'
+          needle = '  postflight_steps do\n    on_macos do\n'
+          assert needle in cask
+          cask = cask.replace(needle, needle + seed)
+          out = root / "runtime"
+          out.mkdir()
+          (out / "cask-probe.rb").write_text(cask)
+          # Negative control: identical hook with removal omitted.
+          control = re.sub(r'^\s*run "/usr/bin/xattr", args: \["-dr".*\]\n', '', cask, flags=re.M)
+          assert control != cask
+          (out / "control.rb.txt").write_text(control)
+          PY
+          cp runtime/cask-probe.rb runtime/fixed.rb.txt
+          cp runtime/control.rb.txt runtime/cask-probe.rb
+          brew install --cask "$PWD/runtime/cask-probe.rb"
+          binary="$(find "$(brew --caskroom)/cask-probe" -type f -name 'cask-probe_*_darwin_*' | head -n 1)"
+          test -n "$binary"
+          /usr/bin/xattr -p com.apple.quarantine "$binary"
+          brew uninstall --cask cask-probe
+          cp runtime/fixed.rb.txt runtime/cask-probe.rb
+          brew install --cask "$PWD/runtime/cask-probe.rb"
+          binary="$(find "$(brew --caskroom)/cask-probe" -type f -name 'cask-probe_*_darwin_*' | head -n 1)"
+          test -n "$binary"
+          ! /usr/bin/xattr -p com.apple.quarantine "$binary"
+          test "$(cask-probe)" = cask-probe-ok
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: cask-evidence
+          path: |
+            dist/homebrew/Casks/*.rb
+            runtime/*.rb*
+            brew-info.log
+          retention-days: 7
